@@ -61,6 +61,9 @@ CODE_FILES = [
     "meme_generator/resources/resource_list.json",
 ]
 
+# 除表情目录和字体外，还有这些小图片资源（emoji 图标、UI 图标）也是素材
+EXTRA_ASSET_DIRS = ["meme_generator/resources"]
+
 ASSET_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ttf", ".otf", ".ttc"}
 HF_ONLY_FILES = {
     "app.py",
@@ -114,6 +117,17 @@ def collect_local(repo_root: Path) -> tuple[dict, dict]:
         for p in fonts.iterdir():
             if p.is_file() and p.suffix.lower() in ASSET_EXTS:
                 assets[p.relative_to(repo_root).as_posix()] = file_hashes(p)
+
+    # meme_generator/resources 下的小图片（emoji/UI 图标）
+    for rel_dir in EXTRA_ASSET_DIRS:
+        d = repo_root / rel_dir
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            if not p.is_file() or p.suffix.lower() not in ASSET_EXTS:
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            assets[rel] = file_hashes(p)
 
     return code, assets
 
