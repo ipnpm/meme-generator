@@ -242,17 +242,25 @@ def sync_target(
     local: dict[str, tuple[str, str]],
     label: str,
     dry_run: bool,
-    protect_prefixes: tuple[str, ...] = (),
+    protect_asset_prefixes: tuple[str, ...] = (),
 ) -> bool:
     print(f"\n[{label}] 本地 {len(local)} 个文件，读取远端清单 ...", flush=True)
     remote = collect_remote(api, repo_id, repo_type)
     print(f"[{label}] 远端 {len(remote)} 个文件", flush=True)
 
     to_upload = sorted(p for p, h in local.items() if p not in remote or not matches(remote[p], h))
-    # 不在本地、且不在保护前缀里的远端文件才删除。
-    # Space 的表情图片由 clean_space_assets.py 在校验 Dataset 完整性后统一清理，
-    # 这里绝不能直接删（否则可能把 Space 删空而 Dataset 还没传完）。
-    to_delete = sorted(p for p in remote if p not in local and not p.startswith(protect_prefixes))
+    # 不在本地、且不属于受保护远端素材的文件才删除。
+    # Space 上的表情图片由 clean_space_assets.py 在校验 Dataset 完整性后统一清理，
+    # 普通同步不删这些图片；但会删除已从仓库移除的表情代码，避免 Space 继续加载陈旧表情。
+    to_delete = sorted(
+        p
+        for p in remote
+        if p not in local
+        and not (
+            p.startswith(protect_asset_prefixes)
+            and Path(p).suffix.lower() in ASSET_EXTS
+        )
+    )
     print(f"[{label}] 差异: 上传 {len(to_upload)}，删除 {len(to_delete)}", flush=True)
 
     if not to_upload and not to_delete:
@@ -325,7 +333,7 @@ def main() -> int:
             code,
             "space",
             args.dry_run,
-            protect_prefixes=tuple(MEME_DIRS),
+            protect_asset_prefixes=tuple(MEME_DIRS),
         )
 
     if args.dry_run:
