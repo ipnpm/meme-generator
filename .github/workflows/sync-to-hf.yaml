@@ -1,7 +1,7 @@
-name: 同步表情到 HuggingFace Space
+name: 同步表情到 HuggingFace
 
-# 当表情目录或核心代码有更新时触发（上游 sync.yaml 每小时同步一次表情，
-# 它提交后会 push 到 main，这里跟着触发）；也支持手动运行
+# 代码 → Space（几 MB），图片和字体 → Dataset（无 1GB 限制）
+# 由 sync.yaml 提交表情后显式触发，也支持手动运行
 on:
   push:
     branches:
@@ -12,9 +12,10 @@ on:
       - "meme_generator/memes_emoji/**"
       - "meme_generator/memes_other/**"
       - "meme_generator/memes_emoji_nsfw/**"
+      - "meme_generator/memes_tudou/**"
       - "meme_generator/*.py"
+      - "resources/fonts/**"
       - "pyproject.toml"
-      - "uv.lock"
   workflow_dispatch:
 
 concurrency:
@@ -30,9 +31,6 @@ jobs:
     steps:
       - name: 检出仓库代码
         uses: actions/checkout@v4
-        with:
-          # 需要 fetch 一些历史，用于生成提交信息里的对比范围
-          fetch-depth: 10
 
       - name: 安装 Python
         uses: actions/setup-python@v5
@@ -42,13 +40,9 @@ jobs:
       - name: 安装 huggingface_hub
         run: pip install "huggingface_hub[upload]"
 
-      - name: 同步表情目录到 HF Space
+      - name: 同步（代码→Space，素材→Dataset）
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: ${{ vars.HF_REPO || 'donotthink/meme' }}
+          HF_ASSETS_REPO: ${{ vars.HF_ASSETS_REPO || 'donotthink/meme-assets' }}
         run: python tools/sync_to_hf.py
-
-      - name: 输出结果摘要
-        if: always()
-        run: |
-          echo "=== 同步完成 ==="

@@ -1,0 +1,49 @@
+name: 迁移素材到 Dataset（一次性）
+
+# 背景：HF Space 有 1GB 存储硬上限，全部表情素材 1.34GB 放不下。
+# 本 workflow 做一次性迁移：
+#   1. 创建 Dataset 仓库（donotthink/meme-assets）
+#   2. 把所有图片和字体上传到 Dataset
+#   3. 从 Space 删除图片和字体（只保留代码）
+#   4. squash Space 的 git 历史，回收旧版本占用的 285MB
+#
+# 跑完之后日常同步由 sync-to-hf.yaml 负责（代码→Space，素材→Dataset）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 huggingface_hub
+        run: pip install "huggingface_hub[upload]"
+
+      - name: 创建 Dataset 仓库并上传素材
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_ASSETS_REPO: ${{ vars.HF_ASSETS_REPO || 'donotthink/meme-assets' }}
+        run: python tools/sync_to_hf.py --skip-space
+
+      - name: 清理 Space 上的素材（只留代码）
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO || 'donotthink/meme' }}
+        run: python tools/clean_space_assets.py
+
+      - name: 更新 Space 的 app.py（改为从 Dataset 拉素材）
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO || 'donotthink/meme' }}
+        run: python tools/upload_space_app.py
