@@ -242,13 +242,17 @@ def sync_target(
     local: dict[str, tuple[str, str]],
     label: str,
     dry_run: bool,
+    protect_prefixes: tuple[str, ...] = (),
 ) -> bool:
     print(f"\n[{label}] 本地 {len(local)} 个文件，读取远端清单 ...", flush=True)
     remote = collect_remote(api, repo_id, repo_type)
     print(f"[{label}] 远端 {len(remote)} 个文件", flush=True)
 
     to_upload = sorted(p for p, h in local.items() if p not in remote or not matches(remote[p], h))
-    to_delete = sorted(p for p in remote if p not in local)
+    # 不在本地、且不在保护前缀里的远端文件才删除。
+    # Space 的表情图片由 clean_space_assets.py 在校验 Dataset 完整性后统一清理，
+    # 这里绝不能直接删（否则可能把 Space 删空而 Dataset 还没传完）。
+    to_delete = sorted(p for p in remote if p not in local and not p.startswith(protect_prefixes))
     print(f"[{label}] 差异: 上传 {len(to_upload)}，删除 {len(to_delete)}", flush=True)
 
     if not to_upload and not to_delete:
@@ -307,10 +311,22 @@ def main() -> int:
 
     ok_space = True
     ok_assets = True
-    if not args.skip_space:
-        ok_space = sync_target(api, HF_SPACE, "space", repo_root, code, "space", args.dry_run)
+    # 顺序很重要：必须先传 Dataset（图片），再传 Space（代码 + 清单）。
+    # 原因：Space 里旧的表情图片已被删除，如果先传清单，Space 会在图片就位前
+    # 被触发重建，启动时下载不全，导致短暂不可用。先保证 Dataset 完整，再更新清单。
     if not args.skip_assets:
         ok_assets = sync_target(api, HF_DATASET, "dataset", repo_root, assets, "dataset", args.dry_run)
+    if not args.skip_space:
+        ok_space = sync_target(
+            api,
+            HF_SPACE,
+            "space",
+            repo_root,
+            code,
+            "space",
+            args.dry_run,
+            protect_prefixes=MEME_DIRS,
+        )
 
     if args.dry_run:
         print("\n[dry-run] 未做任何修改")
