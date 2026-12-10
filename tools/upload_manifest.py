@@ -23,7 +23,7 @@ MEME_DIRS = [
     "meme_generator/memes_emoji_nsfw",
     "meme_generator/memes_tudou",
 ]
-ASSET_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+ASSET_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ttf", ".otf", ".ttc")
 
 
 def main() -> int:
