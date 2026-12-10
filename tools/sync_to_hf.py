@@ -325,7 +325,7 @@ def main() -> int:
             code,
             "space",
             args.dry_run,
-            protect_prefixes=MEME_DIRS,
+            protect_prefixes=tuple(MEME_DIRS),
         )
 
     if args.dry_run:
