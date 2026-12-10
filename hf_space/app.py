@@ -4,27 +4,42 @@
   - 本 Space 只存代码 + assets_manifest.json（几 MB），不存表情图片和字体。
   - 所有素材放在配套的 HF Dataset 仓库（默认 donotthink/meme-assets），
     该仓库没有 1GB 硬上限，占用计入账户总配额。
-  - 启动时按 assets_manifest.json 的清单从 Dataset 下载素材，然后加载表情、启动 FastAPI。
-
-为什么不扫描目录：
-  Space 上的素材目录是空的（素材都删掉了），扫描目录找不出需要哪些文件，
-  必须依赖清单。
+  - 启动时只读取清单，不下载素材；某个表情第一次被调用时，才按需下载
+    它自己的图片并缓存到本地。这样启动只需几秒，也不会因为一次性发起
+    上万次下载请求被 HF 限流或超时。
 """
 
 import asyncio
+import functools
 import json
 import os
+import random
 import shutil
 import subprocess
+import threading
+import time
+import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DEFAULT_ASSETS_REPO = os.environ.get("ASSETS_REPO", "donotthink/meme-assets")
 MANIFEST_PATH = Path("assets_manifest.json")
 
-IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 FONT_EXTS = (".ttf", ".otf", ".ttc")
+DOWNLOAD_WORKERS = 8
+MAX_PARALLEL_DOWNLOADS = 16
+DOWNLOAD_ATTEMPTS = 5
+
+_download_semaphore = threading.Semaphore(MAX_PARALLEL_DOWNLOADS)
+_dir_locks: dict[str, threading.Lock] = {}
+_dir_locks_guard = threading.Lock()
+_ready_dirs: set[str] = set()
+
+_ASSETS_REPO = DEFAULT_ASSETS_REPO
+_MANIFEST_FILES: list[str] = []
+_MANIFEST_BY_DIR: dict[str, list[str]] = {}
+_MANIFEST_SET: set[str] = set()
 
 
 def _looks_valid(data: bytes) -> bool:
@@ -48,89 +63,207 @@ def _looks_valid(data: bytes) -> bool:
     return False
 
 
-def _load_manifest() -> tuple[str, list[str]]:
-    """返回 (dataset_repo, files)。清单缺失时返回空列表。"""
+def _load_manifest() -> tuple[str, list[str], dict[str, list[str]]]:
+    """读取清单并按表情目录建立索引；启动时不下载任何素材。"""
     if not MANIFEST_PATH.exists():
-        print("[assets] 未找到 assets_manifest.json，跳过素材下载", flush=True)
-        return DEFAULT_ASSETS_REPO, []
+        print("[assets] 未找到 assets_manifest.json，跳过按需下载", flush=True)
+        return DEFAULT_ASSETS_REPO, [], {}
+
     try:
         data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        repo = data.get("dataset") or DEFAULT_ASSETS_REPO
-        files = data.get("files") or []
-        print(f"[assets] 清单: {len(files)} 个文件，来自 {repo}", flush=True)
-        return repo, files
     except Exception as e:
         print(f"[assets] 清单解析失败: {e}", flush=True)
-        return DEFAULT_ASSETS_REPO, []
+        return DEFAULT_ASSETS_REPO, [], {}
+
+    repo = data.get("dataset") or DEFAULT_ASSETS_REPO
+    files: list[str] = data.get("files") or []
+    by_dir: dict[str, list[str]] = {}
+    for rel in files:
+        parts = rel.split("/")
+        if len(parts) >= 4 and parts[0] == "meme_generator":
+            by_dir.setdefault("/".join(parts[:3]), []).append(rel)
+
+    print(
+        f"[assets] 清单: {len(files)} 个文件，{len(by_dir)} 个素材目录，来自 {repo}",
+        flush=True,
+    )
+    return repo, files, by_dir
 
 
-def _download_one(rel_path: str, dest: Path, repo: str) -> bool:
-    """从 Dataset 下载单个文件，失败重试。"""
+def _file_ok(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return _looks_valid(f.read(16))
+    except OSError:
+        return False
+
+
+def _download_one(rel_path: str, dest: Path, repo: str) -> None:
+    """下载单个素材；失败按退避重试，最终失败抛出 RuntimeError。"""
     url = f"https://huggingface.co/datasets/{repo}/resolve/main/{rel_path}"
-    for attempt in range(4):
+    last_error: Exception | None = None
+
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        delay = min(30.0, 2.0**attempt)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = resp.read()
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "meme-space/1.0"}
+            )
+            with _download_semaphore:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    data = response.read()
+
             if not data:
                 raise ValueError("empty response")
+            if not _looks_valid(data[:16]):
+                raise ValueError("not an image/font (LFS pointer or error page?)")
+
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-            return True
+            temp = dest.with_name(dest.name + ".part")
+            temp.write_bytes(data)
+            os.replace(temp, dest)
+            return
+        except urllib.error.HTTPError as e:
+            last_error = e
+            if e.code == 404:
+                break
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            if retry_after and retry_after.isdigit():
+                delay = float(retry_after)
         except Exception as e:
-            if attempt == 3:
-                return False
-            import time
+            last_error = e
 
-            time.sleep(1 + attempt * 2)
-    return False
+        if attempt + 1 < DOWNLOAD_ATTEMPTS:
+            time.sleep(delay + random.random())
+
+    raise RuntimeError(f"下载失败: {rel_path}: {last_error}")
 
 
-def materialize_assets():
-    """按清单从 Dataset 拉取素材到本地。"""
-    repo, files = _load_manifest()
-    if not files:
+def _ensure_assets(prefix: str) -> None:
+    """确保某个表情目录的素材已下载到本地（同一目录只下载一次）。"""
+    if prefix in _ready_dirs:
         return
 
-    todo = []
-    for rel in files:
-        p = Path(rel)
-        if p.exists():
-            try:
-                if _looks_valid(p.read_bytes()[:16]):
-                    continue
-            except Exception:
-                pass
-        todo.append(rel)
+    with _dir_locks_guard:
+        lock = _dir_locks.setdefault(prefix, threading.Lock())
 
-    print(f"[assets] 需下载 {len(todo)}/{len(files)} 个", flush=True)
-    if not todo:
+    with lock:
+        if prefix in _ready_dirs:
+            return
+
+        todo = [
+            rel
+            for rel in _MANIFEST_BY_DIR.get(prefix, [])
+            if not _file_ok(Path(rel))
+        ]
+        if todo:
+            print(f"[assets] 下载 {prefix}（{len(todo)} 个文件）", flush=True)
+            with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as executor:
+                futures = [
+                    executor.submit(_download_one, rel, Path(rel), _ASSETS_REPO)
+                    for rel in todo
+                ]
+                for future in futures:
+                    future.result()
+
+        _ready_dirs.add(prefix)
+
+
+def _meme_prefix(meme) -> str | None:
+    """根据表情函数的源文件定位它的素材目录。"""
+    globals_dict = getattr(meme.function, "__globals__", {})
+    module_file = globals_dict.get("__file__")
+    if module_file:
+        try:
+            rel = Path(module_file).resolve().relative_to(Path.cwd().resolve())
+            return rel.parent.as_posix()
+        except (OSError, ValueError):
+            pass
+
+    matches = [p for p in _MANIFEST_BY_DIR if p.rsplit("/", 1)[-1] == meme.key]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _missing_manifest_path(error: FileNotFoundError) -> str | None:
+    filename = error.filename
+    if not filename:
+        return None
+    try:
+        rel = Path(filename).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+    return rel if rel in _MANIFEST_SET else None
+
+
+def _wrap_meme(meme) -> None:
+    """给表情函数包一层：第一次调用时先下载该表情自己的素材。"""
+    prefix = _meme_prefix(meme)
+    if prefix is None:
+        print(f"[assets] 无法定位 {meme.key} 的素材目录，跳过按需下载", flush=True)
+        return
+    if prefix not in _MANIFEST_BY_DIR:
+        return  # 纯文字表情，没有素材
+
+    original = meme.function
+
+    @functools.wraps(original)
+    def wrapper(*args, **kwargs):
+        _ensure_assets(prefix)
+        try:
+            return original(*args, **kwargs)
+        except FileNotFoundError as e:
+            # 少数表情会引用自己目录之外的文件；按清单补下载后重试一次
+            missing = _missing_manifest_path(e)
+            if missing is None:
+                raise
+            _download_one(missing, Path(missing), _ASSETS_REPO)
+            return original(*args, **kwargs)
+
+    meme.function = wrapper
+
+
+def _retry_failed_imports() -> None:
+    """导入阶段因缺少图片而失败的表情，补下载素材后重新导入。"""
+    loaded = set(get_meme_keys())
+    missing = [
+        prefix
+        for prefix in _MANIFEST_BY_DIR
+        if prefix.rsplit("/", 1)[-1] not in loaded
+        and (Path(prefix) / "__init__.py").exists()
+    ]
+    if not missing:
         return
 
-    ok = fail = 0
-    failed = []
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        futures = {ex.submit(_download_one, rel, Path(rel), repo): rel for rel in todo}
-        for fut in as_completed(futures):
-            rel = futures[fut]
-            if fut.result():
-                ok += 1
-            else:
-                fail += 1
-                failed.append(rel)
-            done = ok + fail
-            if done % 500 == 0:
-                print(f"[assets] 进度 {done}/{len(todo)}（失败 {fail}）", flush=True)
+    print(f"[assets] {len(missing)} 个表情模块导入失败，补齐素材后重试", flush=True)
+    for prefix in missing:
+        try:
+            _ensure_assets(prefix)
+        except Exception as e:
+            print(f"[assets] 下载 {prefix} 失败: {e}", flush=True)
+            continue
+        load_meme(prefix.replace("/", "."))
 
-    print(f"[assets] 完成：成功 {ok}，失败 {fail}", flush=True)
-    if failed:
-        for rel in failed[:20]:
-            print(f"[assets] 失败: {rel}", flush=True)
-        if len(failed) > 20:
-            print(f"[assets] ... 还有 {len(failed) - 20} 个", flush=True)
+    still_missing = [
+        prefix
+        for prefix in missing
+        if prefix.rsplit("/", 1)[-1] not in set(get_meme_keys())
+    ]
+    if still_missing:
+        print(f"[assets] 仍有 {len(still_missing)} 个表情模块无法导入", flush=True)
 
 
-materialize_assets()
+_ASSETS_REPO, _MANIFEST_FILES, _MANIFEST_BY_DIR = _load_manifest()
+_MANIFEST_SET = set(_MANIFEST_FILES)
+
+import meme_generator  # noqa: E402,F401  触发 meme_generator/__init__.py 的全量导入
+from meme_generator.manager import get_meme_keys, get_memes, load_meme  # noqa: E402
+
+_retry_failed_imports()
+
+for _meme in get_memes():
+    _wrap_meme(_meme)
+
+from meme_generator.app import app, register_routers  # noqa: E402
 
 # ---- 注册字体 ----
 _font_src = Path("resources/fonts")
@@ -165,9 +298,7 @@ except ImportError:
     print("[zero-gpu] spaces 库不可用，跳过（非 ZeroGPU 环境正常）", flush=True)
 
 # ---- 启动 meme_generator 原生 FastAPI ----
-import uvicorn
-
-from meme_generator.app import app, register_routers
+import uvicorn  # noqa: E402
 
 register_routers()
 
