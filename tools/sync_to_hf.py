@@ -61,8 +61,9 @@ CODE_FILES = [
     "meme_generator/resources/resource_list.json",
 ]
 
-# 除表情目录和字体外，还有这些小图片资源（emoji 图标、UI 图标）也是素材
-EXTRA_ASSET_DIRS = ["meme_generator/resources"]
+# 小体积资源（字体、UI 图标）直接放在 Space 里，不走 Dataset：
+#   表情图片 1300MB → Dataset；字体 85MB + 图标 0.5MB → Space（总计约 87MB，远低于 1GB）
+KEEP_IN_SPACE_DIRS = ["resources/fonts", "meme_generator/resources"]
 
 ASSET_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ttf", ".otf", ".ttc"}
 HF_ONLY_FILES = {
@@ -112,22 +113,15 @@ def collect_local(repo_root: Path) -> tuple[dict, dict]:
         if p.exists():
             code[rel_file] = file_hashes(p)
 
-    fonts = repo_root / "resources/fonts"
-    if fonts.is_dir():
-        for p in fonts.iterdir():
-            if p.is_file() and p.suffix.lower() in ASSET_EXTS:
-                assets[p.relative_to(repo_root).as_posix()] = file_hashes(p)
-
-    # meme_generator/resources 下的小图片（emoji/UI 图标）
-    for rel_dir in EXTRA_ASSET_DIRS:
+    # 字体和小图标体积很小，直接放 Space（不进 Dataset，避免启动时下载）
+    for rel_dir in KEEP_IN_SPACE_DIRS:
         d = repo_root / rel_dir
         if not d.is_dir():
             continue
         for p in d.rglob("*"):
-            if not p.is_file() or p.suffix.lower() not in ASSET_EXTS:
-                continue
-            rel = p.relative_to(repo_root).as_posix()
-            assets[rel] = file_hashes(p)
+            if p.is_file():
+                rel = p.relative_to(repo_root).as_posix()
+                code[rel] = file_hashes(p)
 
     return code, assets
 
