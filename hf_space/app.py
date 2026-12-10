@@ -16,12 +16,14 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 DEFAULT_ASSETS_REPO = os.environ.get("ASSETS_REPO", "donotthink/meme-assets")
 MANIFEST_PATH = Path("assets_manifest.json")
@@ -100,7 +102,7 @@ def _file_ok(path: Path) -> bool:
 
 def _download_one(rel_path: str, dest: Path, repo: str) -> None:
     """下载单个素材；失败按退避重试，最终失败抛出 RuntimeError。"""
-    url = f"https://huggingface.co/datasets/{repo}/resolve/main/{rel_path}"
+    url = f"https://huggingface.co/datasets/{repo}/resolve/main/{quote(rel_path, safe='/')}"
     last_error: Exception | None = None
 
     for attempt in range(DOWNLOAD_ATTEMPTS):
@@ -223,12 +225,16 @@ def _wrap_meme(meme) -> None:
 
 
 def _retry_failed_imports() -> None:
-    """导入阶段因缺少图片而失败的表情，补下载素材后重新导入。"""
-    loaded = set(get_meme_keys())
+    """导入阶段真正失败的表情模块，补下载素材后重新导入。
+
+    不能用表情 key 判断：目录名和 key 不一定相同，重复 key 也会被
+    add_meme 跳过，按 key 判断会把它们误当成导入失败。模块是否导入成功
+    以 sys.modules 为准。
+    """
     missing = [
         prefix
         for prefix in _MANIFEST_BY_DIR
-        if prefix.rsplit("/", 1)[-1] not in loaded
+        if prefix.replace("/", ".") not in sys.modules
         and (Path(prefix) / "__init__.py").exists()
     ]
     if not missing:
@@ -244,9 +250,7 @@ def _retry_failed_imports() -> None:
         load_meme(prefix.replace("/", "."))
 
     still_missing = [
-        prefix
-        for prefix in missing
-        if prefix.rsplit("/", 1)[-1] not in set(get_meme_keys())
+        prefix for prefix in missing if prefix.replace("/", ".") not in sys.modules
     ]
     if still_missing:
         print(f"[assets] 仍有 {len(still_missing)} 个表情模块无法导入", flush=True)
@@ -256,7 +260,7 @@ _ASSETS_REPO, _MANIFEST_FILES, _MANIFEST_BY_DIR = _load_manifest()
 _MANIFEST_SET = set(_MANIFEST_FILES)
 
 import meme_generator  # noqa: E402,F401  触发 meme_generator/__init__.py 的全量导入
-from meme_generator.manager import get_meme_keys, get_memes, load_meme  # noqa: E402
+from meme_generator.manager import get_memes, load_meme  # noqa: E402
 
 _retry_failed_imports()
 
