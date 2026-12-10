@@ -67,6 +67,7 @@ jobs:
           rm -rf meme_generator/memes_jj/!(README.md)
           rm -rf meme_generator/memes_emoji/!(README.md)
           rm -rf meme_generator/memes_emoji_nsfw/!(README.md)
+          rm -rf meme_generator/memes_tudou/!(README.md)
           cp -r ${{ github.workspace }}/meme/meme_generator/memes/* meme_generator/memes/
           cp -r ${{ github.workspace }}/memes_jj/memes/* meme_generator/memes_jj/
           cp -r ${{ github.workspace }}/memes_emoji/emoji/* meme_generator/memes_emoji/
