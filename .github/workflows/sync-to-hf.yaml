@@ -15,6 +15,7 @@ on:
       - "meme_generator/memes_tudou/**"
       - "meme_generator/*.py"
       - "resources/fonts/**"
+      - "hf_space/**"
       - "pyproject.toml"
   workflow_dispatch:
 
@@ -46,3 +47,9 @@ jobs:
           HF_REPO: ${{ vars.HF_REPO || 'donotthink/meme' }}
           HF_ASSETS_REPO: ${{ vars.HF_ASSETS_REPO || 'donotthink/meme-assets' }}
         run: python tools/sync_to_hf.py
+
+      - name: 同步 Space 入口 app.py
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ vars.HF_REPO || 'donotthink/meme' }}
+        run: python tools/upload_space_app.py
